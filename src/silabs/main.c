@@ -30,8 +30,12 @@
 #include "zigbee/relay_cluster.h"
 #include "zigbee/switch_cluster.h"
 
-// TODO: make configurable via ZCL
-#define POLLING_INTERVAL_MS    100
+// Router polling interval: short enough to be reactive to ZCL commands
+#define POLLING_INTERVAL_MS           100
+
+// Battery device fast-poll during join / settle (state machine transitions
+// to 4 s intermediate then 120 s slow poll after settling)
+#define BATTERY_INITIAL_POLL_MS       250
 
 void drop_old_ota_image_if_any() {
     // Drop old OTA image if any exists
@@ -55,10 +59,23 @@ int main(void) {
 
     drop_old_ota_image_if_any();
 
-    // Switch should never "long poll", as it should always be somewhat reactive
-    // to ZCL commands.
+#ifdef BATTERY_POWERED
+    // Battery end-device: begin with fast poll for initial join / steering.
+    // The PM state machine in hal/zigbee.c transitions long poll to 120 s
+    // once post-join settling completes, allowing EM2 sleep between polls.
+    sl_zigbee_af_set_short_poll_interval_ms_cb(BATTERY_INITIAL_POLL_MS);
+    sl_zigbee_af_set_long_poll_interval_ms_cb(BATTERY_INITIAL_POLL_MS);
+
+    // Reduce TX power: a handheld remote is typically within a few metres of
+    // a router, so 0 dBm (1 mW) is sufficient.  This roughly halves TX
+    // current vs the +10 dBm EFR32 default (~12 mA vs ~25 mA at 2.4 GHz).
+    sl_zigbee_set_radio_power(0);
+#else
+    // Router / mains: keep both intervals short so the device is always
+    // responsive to incoming ZCL commands.
     sl_zigbee_af_set_short_poll_interval_ms_cb(POLLING_INTERVAL_MS);
     sl_zigbee_af_set_long_poll_interval_ms_cb(POLLING_INTERVAL_MS);
+#endif
 
 #if defined(SL_CATALOG_KERNEL_PRESENT)
     // Start the kernel. Task(s) created in app_init() will start running.

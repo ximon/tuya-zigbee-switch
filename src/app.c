@@ -88,4 +88,11 @@ void app_task() {
         hal_zigbee_send_announce();
         boot_announce_sent = true;
     }
+
+#if defined(BATTERY_POWERED) && defined(HAL_SILABS)
+    // On Telink, battery is read after every deep-retention wake via
+    // app_reinit_retention().  SiLabs has no retention wake path, so we
+    // check here instead — throttled internally to BATTERY_UPDATE_THROTTLE_MS.
+    battery_cluster_update_on_event();
+#endif
 }

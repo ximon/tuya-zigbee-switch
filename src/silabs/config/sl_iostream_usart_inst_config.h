@@ -76,7 +76,11 @@
 // the energy mode to allow the reception. <i> Default: 1 <i> Limits the lowest
 // energy mode the system can sleep to in order to keep the reception on. May
 // cause higher power consumption.
-#define SL_IOSTREAM_USART_INST_RESTRICT_ENERGY_MODE_TO_ALLOW_RECEPTION    1
+//
+// Set to 0: battery end-devices need EM2 sleep; incoming UART bytes are lost
+// during sleep but there is no host MCU talking to this device.
+// Routers are unaffected: the Zigbee PRO stack keeps them in EM0/EM1.
+#define SL_IOSTREAM_USART_INST_RESTRICT_ENERGY_MODE_TO_ALLOW_RECEPTION    0
 
 // </h>
 

@@ -1,6 +1,9 @@
 #include "hal/zigbee.h"
 
 #include "app/framework/include/af.h"
+#ifdef BATTERY_POWERED
+#include "sl_sleeptimer.h"
+#endif
 #include "app/framework/plugin/ota-client/ota-client.h"
 #include "network-steering.h"
 #include <stddef.h>
@@ -39,6 +42,10 @@ static uint32_t on_command_callback(sl_service_opcode_t opcode,
         cmd->apsFrame->destinationEndpoint, cmd->apsFrame->clusterId);
     if (hal_cluster == NULL || hal_cluster->cmd_callback == NULL)
         return SL_ZIGBEE_ZCL_STATUS_UNSUP_COMMAND;
+
+#ifdef BATTERY_POWERED
+    battery_notify_zcl_activity();
+#endif
 
     hal_zigbee_cmd_result_t res = hal_cluster->cmd_callback(
         cmd->apsFrame->destinationEndpoint, cmd->apsFrame->clusterId,
@@ -177,6 +184,10 @@ sl_zigbee_af_status_t sl_zigbee_af_external_attribute_read_cb(
 
     memmove(buffer, attr->value, attr->size);
 
+#ifdef BATTERY_POWERED
+    battery_notify_zcl_activity();
+#endif
+
     return SL_ZIGBEE_ZCL_STATUS_SUCCESS;
 }
 
@@ -195,6 +206,10 @@ sl_zigbee_af_status_t sl_zigbee_af_external_attribute_write_cb(
     if (attribute_change_callback != NULL) {
         attribute_change_callback(endpoint, clusterId, attr->attribute_id);
     }
+
+#ifdef BATTERY_POWERED
+    battery_notify_zcl_activity();
+#endif
 
     return SL_ZIGBEE_ZCL_STATUS_SUCCESS;
 }
@@ -222,6 +237,17 @@ void hal_register_on_network_status_change_callback(
 }
 
 void sl_zigbee_af_stack_status_callback(sl_status_t status) {
+#ifdef BATTERY_POWERED
+    // Detect cold reboot on an existing network (steering was not running).
+    // On a fresh join, network_steering_in_progress is true, so we leave
+    // that path to sl_zigbee_af_network_steering_complete_cb.
+    if (!network_steering_in_progress) {
+        sl_zigbee_network_status_t ns = sl_zigbee_af_network_state();
+        if (ns == SL_ZIGBEE_JOINED_NETWORK && !pm_enabled && !join_settling) {
+            battery_on_reboot_joined();
+        }
+    }
+#endif
     if (network_status_change_callback != NULL) {
         network_status_change_callback(hal_zigbee_get_network_status());
     }
@@ -245,10 +271,31 @@ void sl_zigbee_af_network_steering_complete_cb(sl_status_t status,
                                                uint8_t finalState) {
     network_steering_in_progress = false;
 
+#ifdef BATTERY_POWERED
+    if (status == SL_STATUS_OK) {
+        // Fresh join: enter fast-poll settle so coordinator can interview us
+        battery_on_join();
+    }
+#endif
+
     // Notify application of network status change
     if (network_status_change_callback != NULL) {
         network_status_change_callback(hal_zigbee_get_network_status());
     }
+}
+
+// Message-sent callback: shorten the report-active window after MAC confirm
+void sl_zigbee_af_message_sent_cb(sl_zigbee_outgoing_message_type_t type,
+                                  uint16_t                          indexOrDestination,
+                                  sl_zigbee_aps_frame_t *           apsFrame,
+                                  uint16_t                          msgLen,
+                                  uint8_t *                         message,
+                                  sl_status_t                       status) {
+#ifdef BATTERY_POWERED
+    if (status == SL_STATUS_OK) {
+        battery_on_message_sent();
+    }
+#endif
 }
 
 static uint8_t make_frame_control(const hal_zigbee_cmd *c) {
@@ -329,15 +376,159 @@ hal_zigbee_status_t hal_zigbee_send_announce(void) {
 void hal_zigbee_init_ota() {
 }
 
-// Battery device sleep support (currently only on Telink platform)
+// ---------------------------------------------------------------------------
+// Battery power management state machine
+//
+// Mirrors the Telink zigbee_network.c implementation.  Transitions:
+//   not-joined → new join → fast-poll settle (≤45 s) →
+//   post-settle transition (4 s poll, ≤15 s ZCL-idle) → slow poll (120 s)
+//
+// The SiLabs `zigbee_pro_leaf_stack` + `zigbee_end_device_support` respect
+// the long-poll interval set here via sl_zigbee_af_set_long_poll_interval_ms_cb,
+// and sl_power_manager_sleep() in the main loop puts the MCU into EM2 between
+// MAC polls automatically.
+// ---------------------------------------------------------------------------
+
+#ifdef BATTERY_POWERED
+
+// Timing constants (ms) — keep in sync with Telink zb_config.h / zigbee_network.c
+#define BATTERY_FAST_POLL_MS            250U
+#define BATTERY_SETTLE_MS               45000U
+#define BATTERY_SETTLE_MIN_MS           20000U
+#define BATTERY_SETTLE_IDLE_MS          15000U
+#define BATTERY_POST_SETTLE_POLL_MS     4000U
+#define BATTERY_POST_SETTLE_IDLE_MS     15000U
+#define BATTERY_REPORT_ACTIVE_MS        1500U
+#define BATTERY_POST_CONFIRM_COOLDOWN_MS 30U
+#define BATTERY_SLOW_POLL_MS            120000U
+
+static bool     pm_enabled             = false;
+static bool     join_settling          = false;
+static uint32_t join_settle_start_ms   = 0;
+static uint32_t last_zcl_activity_ms   = 0;
+static uint32_t zcl_msg_count          = 0;
+static bool     post_settle_active     = false;
+static uint32_t post_settle_start_ms   = 0;
+static bool     report_active          = false;
+static uint32_t report_active_start_ms = 0;
+static uint32_t report_active_timeout  = BATTERY_REPORT_ACTIVE_MS;
+
+static uint32_t battery_now_ms(void) {
+    uint32_t ticks = sl_sleeptimer_get_tick_count();
+    uint32_t freq  = sl_sleeptimer_get_timer_frequency();
+    // Avoid 64-bit division: frequency is typically 32768 or 1000 Hz
+    return (uint32_t)(((uint64_t)ticks * 1000ULL) / freq);
+}
+
+// Called whenever a ZCL message arrives (attribute read/write, command).
+// Updates the settle idle timer and re-arms the post-settle transition.
+static void battery_notify_zcl_activity(void) {
+    last_zcl_activity_ms = battery_now_ms();
+    if (join_settling) {
+        zcl_msg_count++;
+    }
+    if (post_settle_active) {
+        post_settle_start_ms = battery_now_ms();
+    }
+}
+
+// Called on successful new join (from network steering complete callback).
+static void battery_on_join(void) {
+    join_settling        = true;
+    join_settle_start_ms = battery_now_ms();
+    last_zcl_activity_ms = battery_now_ms();
+    zcl_msg_count        = 0;
+    pm_enabled           = false;
+    post_settle_active   = false;
+    report_active        = false;
+    sl_zigbee_af_set_long_poll_interval_ms_cb(BATTERY_FAST_POLL_MS);
+}
+
+// Called on cold reboot when device was already joined.
+// Skip settle: coordinator already interviewed this device.
+static void battery_on_reboot_joined(void) {
+    pm_enabled         = true;
+    join_settling      = false;
+    post_settle_active = false;
+    sl_zigbee_af_set_long_poll_interval_ms_cb(BATTERY_SLOW_POLL_MS);
+}
+
+// Called from sl_zigbee_af_message_sent_cb on successful delivery.
+// Shortens the report-active safety window to a brief cooldown.
+static void battery_on_message_sent(void) {
+    if (!report_active) {
+        return;
+    }
+    report_active_start_ms = battery_now_ms();
+    report_active_timeout  = BATTERY_POST_CONFIRM_COOLDOWN_MS;
+}
+
 void hal_zigbee_check_settle_timer(void) {
-    // Silabs: no-op (sleep management not yet implemented)
+    if (!join_settling) {
+        return;
+    }
+
+    uint32_t now     = battery_now_ms();
+    uint32_t elapsed = now - join_settle_start_ms;
+
+    bool hard_timeout = (elapsed >= BATTERY_SETTLE_MS);
+    bool early_end    = false;
+
+    if (!hard_timeout && elapsed >= BATTERY_SETTLE_MIN_MS && zcl_msg_count > 0) {
+        if ((now - last_zcl_activity_ms) >= BATTERY_SETTLE_IDLE_MS) {
+            early_end = true;
+        }
+    }
+
+    if (hard_timeout || early_end) {
+        join_settling        = false;
+        pm_enabled           = true;
+        post_settle_active   = true;
+        post_settle_start_ms = battery_now_ms();
+        sl_zigbee_af_set_long_poll_interval_ms_cb(BATTERY_POST_SETTLE_POLL_MS);
+    }
 }
 
 void hal_zigbee_check_report_active_timer(void) {
-    // Silabs: no-op (sleep management not yet implemented)
+    if (!report_active) {
+        return;
+    }
+    if ((battery_now_ms() - report_active_start_ms) >= report_active_timeout) {
+        report_active         = false;
+        report_active_timeout = BATTERY_REPORT_ACTIVE_MS;
+    }
 }
 
 void hal_zigbee_check_post_settle_timer(void) {
-    // Silabs: no-op (sleep management not yet implemented)
+    if (!post_settle_active) {
+        return;
+    }
+    if ((battery_now_ms() - post_settle_start_ms) >= BATTERY_POST_SETTLE_IDLE_MS) {
+        post_settle_active = false;
+        sl_zigbee_af_set_long_poll_interval_ms_cb(BATTERY_SLOW_POLL_MS);
+    }
 }
+
+bool hal_zigbee_is_sleep_allowed(void) {
+    if (!pm_enabled) {
+        return false;
+    }
+    return !join_settling && !report_active;
+}
+
+#else // !BATTERY_POWERED — router, always mains-powered
+
+void hal_zigbee_check_settle_timer(void) {
+}
+
+void hal_zigbee_check_report_active_timer(void) {
+}
+
+void hal_zigbee_check_post_settle_timer(void) {
+}
+
+bool hal_zigbee_is_sleep_allowed(void) {
+    return true; // sl_power_manager_sleep() manages EM level for routers
+}
+
+#endif // BATTERY_POWERED

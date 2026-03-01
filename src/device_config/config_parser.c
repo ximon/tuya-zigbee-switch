@@ -34,6 +34,11 @@ network_indicator_t network_indicator = {
     .leds                        = { NULL, NULL, NULL, NULL },
     .has_dedicated_led           = 0,
     .manual_state_when_connected = 1,
+#ifdef BATTERY_POWERED
+    // Battery: limit not-connected blinks so the MCU isn't woken every 500 ms
+    // indefinitely while waiting to join (prevents EM2 sleep on SiLabs).
+    .battery_mode                = 1,
+#endif
 };
 
 led_t   leds[5];

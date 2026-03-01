@@ -34,8 +34,15 @@ void network_indicator_not_connected(network_indicator_t *indicator) {
     led_t **led = indicator->leds;
 
     while (*led != NULL && (led - indicator->leds) < 4) {
-        if ((*led)->blink_times_left != LED_BLINK_FOREVER) {
-            led_blink(*led, 500, 500, LED_BLINK_FOREVER);
+        if (indicator->battery_mode) {
+            // Battery devices: blink a fixed number of times then go dark.
+            // Blinking forever would schedule a task every 500 ms, preventing
+            // the MCU from entering EM2 sleep between join attempts.
+            led_blink(*led, 500, 500, NETWORK_INDICATOR_BATTERY_NOT_CONNECTED_BLINKS);
+        } else {
+            if ((*led)->blink_times_left != LED_BLINK_FOREVER) {
+                led_blink(*led, 500, 500, LED_BLINK_FOREVER);
+            }
         }
         led++;
     }
